@@ -6,21 +6,58 @@ Installing this package is the entire integration — the `escriptorium.engines`
 
 ## Install
 
-This is a plugin: it installs *into* an eScriptorium environment. Build an image that layers it onto
-eScriptorium's own rather than pip-installing by hand — an engine must not move the dependency
-versions eScriptorium and kraken were installed with, and the Dockerfile guards that by freezing the
-shared packages as constraints and running `pip check`.
+This is a plugin: it installs *into* an eScriptorium environment.
+
+### Expected in the environment
+
+pip installs `transformers` (5.x), `huggingface_hub` (≥ 1.0), `sentencepiece` and Pillow.
+Everything else has to be there already:
+
+- eScriptorium **with the engine layer**, i.e. the `feature/engine-layer-upstream` branch of
+  [gitlab.com/adibender-gitlab/escriptorium](https://gitlab.com/adibender-gitlab/escriptorium/-/tree/feature/engine-layer-upstream).
+  That is where the contract this package imports (`engines.base`) lives; upstream eScriptorium does
+  not read the `escriptorium.engines` entry point group yet, so the engine would install there but
+  never appear. The same applies to the image you build on: use one built from that branch.
+- Python ≥ 3.10.
+- **PyTorch**, ideally the CUDA build eScriptorium's image already carries for kraken. It is
+  deliberately not a dependency: letting pip resolve torch would replace that build with a CPU
+  wheel. Without CUDA the engine runs on CPU, slowly.
+- network access to huggingface.co from the worker containers, at least the first time a model is
+  used, and ideally a **shared Hugging Face cache** (see below).
+
+An engine must not move the dependency versions eScriptorium and kraken were installed with. Newer
+transformers releases require `safetensors>=0.8` while kraken 7.0 pins `~=0.7.0`, and a plain
+`pip install` would upgrade it and leave kraken broken. Both install routes below therefore freeze
+the shared packages as constraints and finish with `pip check`.
+
+### With Docker (recommended)
 
 ```sh
 # The Dockerfile's BASE_IMAGE defaults to escriptorium-tesseract:latest, so that one image can carry
-# several engines. Any eScriptorium image works:
-docker build --build-arg BASE_IMAGE=registry.gitlab.com/scripta/escriptorium:latest \
+# several engines. Any eScriptorium image with the engine layer works:
+docker build --build-arg BASE_IMAGE=<an eScriptorium image with the engine layer> \
              -t escriptorium-engines:latest .
 ```
 
-Point the app containers at that image, and give them a **shared** Hugging Face cache: weights are
-downloaded the first time a model is used, and without a shared cache every worker downloads its own
-copy.
+### With pip, from GitHub
+
+Inside an eScriptorium environment that already has everything listed above:
+
+```sh
+pip freeze | grep -i -E '^(safetensors|huggingface[-_]hub|numpy|torch|torchvision|pillow|protobuf)==' \
+    > /tmp/base-constraints.txt
+pip install -c /tmp/base-constraints.txt "git+https://github.com/adibender/escriptorium-engine-trocr"
+pip check
+```
+
+Append `@<commit>` or `@<tag>` to the URL to pin a version. From a local checkout, use `-e .`
+instead of the URL. If `pip check` reports a conflict, do not use the environment: kraken is the
+likely casualty.
+
+### Shared Hugging Face cache
+
+Weights are downloaded the first time a model is used; without a shared cache every worker downloads
+its own copy.
 
 ```yaml
 # docker-compose.override.yml
@@ -38,11 +75,16 @@ volumes:
   hf-cache:
 ```
 
-**Restart the app containers.** Entry points are read when a process starts, so a container that is
-already running never notices a newly installed engine.
+### Restart
 
-Verify: `GET /api/engines/` lists `trocr`, and *TrOCR* appears in the model picker of the Transcribe
-dialog.
+**Restart every app container after installing**, including the celery workers (`web`,
+`celery-main`, `celery-gpu`, `celery-intensive-inference`). Entry points are read when a process
+starts, so a container that is already running never notices a newly installed engine. The same
+holds after upgrading or uninstalling the package.
+
+### Verify
+
+`GET /api/engines/` lists `trocr`, and *TrOCR* appears in the model picker of the Transcribe dialog.
 
 ## Use
 
